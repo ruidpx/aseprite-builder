@@ -1,3 +1,4 @@
+
 name: Build and release Aseprite
 
 on:
@@ -6,6 +7,7 @@ on:
       - main
     paths:
       - 'BuildLog.md'
+
   workflow_dispatch:
     inputs:
       publish:
@@ -13,24 +15,25 @@ on:
         type: boolean
         required: true
         default: true
+
 env:
   BUILD_TYPE: Release
 
 jobs:
   fetch-aseprite-info:
-    name: Fetch deps info
+    name: Fetch Aseprite Info
     runs-on: ubuntu-latest
     outputs:
-      download-link: ${{ steps.aseprite-link.outputs.download-link }}
       release-tag: ${{ steps.aseprite-link.outputs.release-tag }}
+
     steps:
-      - name: Fetch Aseprite release link
+      - name: Fetch Aseprite Release Info
         id: aseprite-link
         uses: a1393323447/fetch-release@main
         with:
-            group: aseprite
-            repo: aseprite
-            match: Aseprite-.*?-Source.zip
+          group: aseprite
+          repo: aseprite
+          match: Aseprite-.*?-Source.zip
 
   create-release:
     name: Create Release
@@ -39,9 +42,12 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
     permissions:
       contents: write
+
     steps:
       - uses: actions/checkout@v7
-      - uses: ncipollo/release-action@v1.21.0
+
+      - name: Create GitHub Release
+        uses: ncipollo/release-action@v1.21.0
         with:
           tag: ${{ needs.fetch-aseprite-info.outputs.release-tag }}
           body: Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}
@@ -50,147 +56,267 @@ jobs:
 
   build-aseprite:
     name: Build Aseprite
-    needs: [fetch-aseprite-info, create-release]
+    needs:
+      - fetch-aseprite-info
+      - create-release
+
     if: >-
-      ${{ !cancelled() && needs.fetch-aseprite-info.result == 'success' &&
-          (needs.create-release.result == 'success' ||
-           (github.event_name == 'workflow_dispatch' && !inputs.publish &&
-            needs.create-release.result == 'skipped')) }}
+      ${{
+        !cancelled() &&
+        needs.fetch-aseprite-info.result == 'success' &&
+        (
+          needs.create-release.result == 'success' ||
+          (
+            github.event_name == 'workflow_dispatch' &&
+            !inputs.publish &&
+            needs.create-release.result == 'skipped'
+          )
+        )
+      }}
+
     permissions:
       contents: write
-    runs-on: ${{ matrix.os }}
-    strategy:
-        matrix:
-          # Ubuntu 26.04's static OpenSSL dependencies break bundled libarchive.
-          # Keep the last working Linux baseline until that integration is fixed.
-          os: [ windows-latest ]
-        fail-fast: false
+
+    runs-on: windows-latest
+
     steps:
-      - name: Install Dependencies
-        if: runner.os == 'Linux'
-        shell: bash
+      # 1. 获取当前仓库
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      # 2. 安装 Ninja
+      - name: Install Ninja
+        shell: pwsh
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y \
-            libpixman-1-dev libfreetype6-dev libharfbuzz-dev zlib1g-dev \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev \
-            libfontconfig1-dev
-      - uses: actions/checkout@v7
+          $ErrorActionPreference = 'Stop'
+
+          $ninjaZip = Join-Path $env:RUNNER_TEMP 'ninja-win.zip'
+          $ninjaDir = Join-Path $env:RUNNER_TEMP 'ninja'
+
+          Invoke-WebRequest `
+            -Uri 'https://github.com/ninja-build/ninja/releases/latest/download/ninja-win.zip' `
+            -OutFile $ninjaZip
+
+          if (Test-Path $ninjaDir) {
+            Remove-Item $ninjaDir -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $ninjaDir | Out-Null
+
+          Expand-Archive -Path $ninjaZip -DestinationPath $ninjaDir -Force
+
+          if (-not (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
+            throw 'Ninja executable not found.'
+          }
+
+          Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+
+          & (Join-Path $ninjaDir 'ninja.exe') --version
+
+      # 3. 配置 MSVC 编译环境
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+
+      # 4. 下载 Aseprite 源码
       - name: Install Aseprite
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.fetch-aseprite-info.outputs.release-tag }}
         run: |
-          git clone --recurse-submodules -j8 https://github.com/aseprite/aseprite --branch ${{ needs.fetch-aseprite-info.outputs.release-tag }}
+          set -euo pipefail
+
+          git clone \
+            --depth 1 \
+            --recurse-submodules \
+            -j8 \
+            https://github.com/aseprite/aseprite \
+            --branch "$RELEASE_TAG"
+
+          test -f aseprite/CMakeLists.txt
+          test -f aseprite/laf/misc/skia-url.sh
+
+      # 5. 下载并安装 Skia
       - name: Install Skia
         working-directory: aseprite
-        shell: bash
+        shell: pwsh
         run: |
-          if [[ "${{ runner.os }}" == "Windows" ]] ; then
-            choco install wget -y --no-progress
-            wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip
-            unzip Skia-Windows-Release-x64.zip -d skia
-          elif [[ "${{ runner.os }}" == "macOS" ]] ; then
-            wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-macOS-Release-arm64.zip
-            unzip Skia-macOS-Release-arm64.zip -d skia
-          else
-            wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Linux-Release-x64.zip
-            unzip Skia-Linux-Release-x64.zip -d skia
-          fi
-      - uses: aseprite/get-ninja@main
-      - uses: ilammy/msvc-dev-cmd@v1.13.0
-        if: runner.os == 'Windows'
+          $ErrorActionPreference = 'Stop'
+
+          $skiaUrl = (& bash laf/misc/skia-url.sh Release).Trim()
+
+          if ($LASTEXITCODE -ne 0 -or -not $skiaUrl) {
+            throw 'Failed to resolve Skia download URL.'
+          }
+
+          Write-Host "Skia URL: $skiaUrl"
+
+          $skiaZip = Join-Path $env:RUNNER_TEMP 'skia.zip'
+
+          Invoke-WebRequest -Uri $skiaUrl -OutFile $skiaZip
+
+          if ((Get-Item $skiaZip).Length -eq 0) {
+            throw 'Downloaded Skia archive is empty.'
+          }
+
+          Expand-Archive `
+            -Path $skiaZip `
+            -DestinationPath "$PWD/skia" `
+            -Force
+
+          if (-not (Test-Path 'skia/out/Release-x64')) {
+            throw 'Skia Release-x64 library directory not found.'
+          }
+
+      # 6. 检查构建环境
+      - name: Verify Build Environment
+        shell: bash
+        working-directory: aseprite
+        run: |
+          set -euo pipefail
+
+          cmake --version
+          ninja --version
+          cl
+          test -f skia/out/Release-x64/skia.lib
+
+      # 7. 生成 CMake 构建文件
       - name: Generating Makefiles
         shell: bash
         working-directory: aseprite
         run: |
+          set -euo pipefail
+
           export enable_ccache=off
-          export laf_backend=skia
           export enable_scripting=on
 
-          if [[ "${{ runner.os }}" == "macOS" ]] ; then
-            export skia_arch=arm64
-          else
-            export skia_arch=x64
-          fi
+          skia_dir="$(cygpath -m "$PWD/skia")"
+          skia_lib_dir="$(cygpath -m "$PWD/skia/out/Release-x64")"
+
+          test -d "$skia_dir"
+          test -f "$skia_lib_dir/skia.lib"
 
           cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=10.9 \
+            -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
             -DENABLE_TESTS=OFF \
             -DENABLE_I18N_STRINGS=ON \
-            -DENABLE_SCRIPTING=$enable_scripting \
-            -DENABLE_CCACHE=$enable_ccache \
-            -DLAF_BACKEND=$laf_backend \
-            -DSKIA_DIR=$(realpath skia) \
-            -DOPENSSL_USE_STATIC_LIBS=ON \
-            -DSKIA_LIBRARY_DIR=$(realpath skia/out/Release-$skia_arch)
+            -DENABLE_SCRIPTING="${enable_scripting}" \
+            -DENABLE_CCACHE="${enable_ccache}" \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR="$skia_dir" \
+            -DSKIA_LIBRARY_DIR="$skia_lib_dir"
+
+      # 8. 编译 Aseprite
       - name: Compiling
         shell: bash
         working-directory: aseprite
         run: |
-          cd build && ninja
-      - name: Clean Up Build folder
-        working-directory: aseprite/build/bin
+          set -euo pipefail
+          cmake --build build --target aseprite --parallel
+
+      # 9. 清理构建目录
+      - name: Clean Up Build Folder
         shell: bash
-        run: find . -mindepth 1 ! \( -name 'aseprite' -o -name 'aseprite.exe' -o -name 'data' -prune -o -name 'Aseprite.app' -prune \) -exec rm -rf {} +
-      - name: Verify bundled translations
         working-directory: aseprite/build/bin
-        shell: bash
         run: |
-          data_dir=data
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            data_dir=Aseprite.app/Contents/Resources/data
+          set -euo pipefail
+
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name 'aseprite.exe' \
+            ! -name 'data' \
+            -exec rm -rf -- {} +
+
+          test -f aseprite.exe
+          test -d data
+
+      # 10. 验证翻译文件
+      - name: Verify Bundled Translations
+        shell: bash
+        working-directory: aseprite/build/bin
+        run: |
+          set -euo pipefail
+
+          strings_dir="data/strings.git"
+
+          if [[ ! -d "$strings_dir" ]]; then
+            echo "Translation directory not found: $strings_dir" >&2
+            exit 1
           fi
-          strings_dir="$data_dir/strings.git"
 
           translation_found=false
+
           for translation in "$strings_dir"/*.ini; do
-            if [[ "${translation##*/}" != en.ini && -f "$translation" ]] &&
-                grep -Eq '^[[:space:]]*\[[^]]+\]' "$translation"; then
+            if [[ -f "$translation" ]] &&
+               [[ "${translation##*/}" != "en.ini" ]] &&
+               grep -Eq '^[[:space:]]*\[[^]]+\]' "$translation"; then
               translation_found=true
               break
             fi
           done
+
           if [[ "$translation_found" != true ]]; then
-            echo "No non-English translation content found in $strings_dir" >&2
+            echo "No non-English translation content found." >&2
             exit 1
           fi
 
-          # Keep translations and licensing files; omit only Git metadata.
+          # Keep translations and licensing files.
           rm -rf "$strings_dir/.git"
-      - name: Make portable zip
+
+      # 11. 创建便携版配置
+      - name: Make Portable
+        shell: pwsh
         working-directory: aseprite/build/bin
-        run: echo '# This file is here so Aseprite behaves as a portable program' > aseprite.ini
-      - name: Verify Linux executable
-        if: runner.os == 'Linux'
-        timeout-minutes: 2
-        working-directory: aseprite/build/bin
+        run: |
+          Set-Content `
+            -Path aseprite.ini `
+            -Value '# This file is here so Aseprite behaves as a portable program' `
+            -NoNewline
+
+      # 12. 验证可执行文件
+      - name: Verify Executable
         shell: bash
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/verify-linux.sh"
-      - name: Create ZIP archive
-        if: runner.os != 'macOS'
         working-directory: aseprite/build/bin
-        run: 7z -tzip a Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-${{ runner.os }}.zip *
-      - name: Package and verify macOS archive
-        if: runner.os == 'macOS'
-        timeout-minutes: 10
-        working-directory: aseprite/build/bin
+        run: |
+          set -euo pipefail
+
+          ./aseprite.exe --version
+
+      # 13. 创建 ZIP
+      - name: Create ZIP Archive
         shell: bash
+        working-directory: aseprite/build/bin
         env:
-          ARCHIVE_NAME: Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-${{ runner.os }}.zip
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/package-macos.sh" "$ARCHIVE_NAME"
-      - name: Upload validation artifact
+          RELEASE_TAG: ${{ needs.fetch-aseprite-info.outputs.release-tag }}
+        run: |
+          set -euo pipefail
+
+          archive="Aseprite-${RELEASE_TAG}-Windows.zip"
+
+          7z a -tzip "$archive" *
+
+          test -f "$archive"
+          test -s "$archive"
+
+          7z t "$archive"
+
+      # 14. 上传验证构建产物
+      - name: Upload Validation Artifact
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
         uses: actions/upload-artifact@v7
         with:
-          name: Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-${{ runner.os }}-${{ runner.arch }}-attempt${{ github.run_attempt }}
-          path: aseprite/build/bin/Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-${{ runner.os }}.zip
+          name: Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-Windows-attempt${{ github.run_attempt }}
+          path: aseprite/build/bin/Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-Windows.zip
           if-no-files-found: error
           compression-level: 0
-      - name: Upload release
+
+      # 15. 发布 Release
+      - name: Upload Release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: aseprite/build/bin/Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-${{ runner.os }}.zip
-          asset_name: Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-${{ runner.os }}.zip
+          file: aseprite/build/bin/Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-Windows.zip
+          asset_name: Aseprite-${{ needs.fetch-aseprite-info.outputs.release-tag }}-Windows.zip
           tag: ${{ needs.fetch-aseprite-info.outputs.release-tag }}
+          overwrite: true
